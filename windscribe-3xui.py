@@ -133,13 +133,19 @@ def paths(dev):
 def newslot():
     rules=cmd('ip','-4','rule','show')
     routes=cmd('ip','-4','route','show','table','all')
+    reserved=set()
+    for f in WG.glob('*.conf'):
+        for line in f.read_text(errors='replace').splitlines():
+            match=re.match(r'(?i)^\s*Table\s*=\s*(\d+)\b',line)
+            if match:
+                reserved.add(int(match[1]))
     links={i['ifname'] for i in json.loads(cmd('ip','-j','link','show'))}
     units=cmd('systemctl','list-unit-files','--no-legend','--no-pager')
     for n in range(100):
         dev='wg-usa'+(str(n+1) if n else '')
         t,r=51888+n,10088+2*n
         cfg,guard,dep=paths(dev)
-        if dev in links or any(os.path.lexists(p) for p in (cfg,guard,dep.parent)):
+        if t in reserved or dev in links or any(os.path.lexists(p) for p in (cfg,guard,dep.parent)):
             continue
         if any(s in units for s in (dev+'-killswitch.service','wg-quick@'+dev+'.service')):
             continue
@@ -480,7 +486,7 @@ def main():
     lock=open('/run/windscribe-native-install.lock','a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if len(sys.argv)==1:
-        print('1  Install a new tunnel\n2  Switch config on an existing tunnel\n'
+        print('1  Add a new tunnel (first or additional)\n2  Switch config on an existing tunnel\n'
               '3  Restore the previous profile\n4  Print current 3x-ui JSON\n'
               '5  List existing tunnels\n6  Remove one tunnel\n0  Exit')
         action=input('Option: ').strip()
@@ -511,7 +517,11 @@ def main():
                 raise RuntimeError('No different backup found.')
             switch(dev,source(input('Replacement .conf file or directory containing one .conf: ')))
             return
-        path=input('Windscribe .conf file or directory containing one .conf: ')
+        if inventory():
+            print('Adding a separate tunnel. Use a unique Windscribe keypair and IPv4 address.')
+        path=input('New Windscribe .conf file or directory containing one .conf (0 cancels): ')
+        if path.strip()=='0':
+            return
     else:
         check(len(sys.argv)==2,'Run without arguments for the menu, or supply one install path.')
         path=sys.argv[1]
@@ -550,6 +560,9 @@ def main():
     check(not re.search(r'(?<![\d.])'+re.escape(ip)+r'(?![\d.])',cmd('ip','-4','rule','show')),
           'An existing routing rule references this IP.')
     slot=newslot()
+    dev,table,priority=slot
+    print(f'New interface: {dev}   3x-ui tag: {outbound(dev,ip)["tag"]}')
+    print(f'Routing table: {table}   Source rule: {priority}   Guard: {priority+1}')
     missing=[pkg for pkg,bins in [('wireguard-tools',['wg','wg-quick']),('curl',['curl'])]
              if any(not shutil.which(b) for b in bins)]
     if missing:
