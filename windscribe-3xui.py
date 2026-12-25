@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Ubuntu native Windscribe installer. Install, switch, restore or print Freedom JSON."""
+"""Ubuntu native Windscribe installer. List, install, switch, restore, remove or print Freedom JSON."""
 import base64, configparser, ipaddress, json, os, re, secrets, shutil, signal
 import subprocess as sp
 import sys, tempfile
@@ -175,15 +175,38 @@ def show(dev,ip,existing=False):
     print('Check balancer prefixes and test one client before migrating any rules.\n')
     print(json.dumps(outbound(dev,ip),indent=2))
 
+def inventory():
+    names=sorted((p.stem for p in WG.glob('wg-usa*.conf')
+        if re.fullmatch(r'wg-usa(?:[2-9]|[1-9][0-9]|100)?',p.stem)
+        and all(f.is_file() for f in paths(p.stem))),key=lambda d:int(d[6:] or 1))
+    print('\nManaged Windscribe tunnels')
+    print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}Endpoint')
+    for i,dev in enumerate(names,1):
+        try:
+            ip,endpoint=profile(paths(dev)[0])[:2]
+        except (RuntimeError,OSError):
+            ip,endpoint='?','Unreadable configuration'
+        state,guard=[cmd('systemctl','show','--property=ActiveState','--value',svc,
+                         optional=True) or '?' for svc in
+                         ('wg-quick@'+dev+'.service',dev+'-killswitch.service')]
+        print(f'{i:<4}{dev:<14}{state:<11}{guard:<11}{ip:<17}{outbound(dev,ip)["tag"]:<21}{endpoint}')
+    if not names:
+        print('No managed tunnels. Choose option 1 to install one.')
+    other={p.stem for p in WG.glob('*.conf')}
+    if shutil.which('wg'):
+        other.update(cmd('wg','show','interfaces',optional=True).split())
+    other.difference_update(names)
+    if other:
+        print('Other WireGuard profiles or interfaces (read-only):',', '.join(map(ascii,sorted(other))))
+    return names
+
 def select_tunnel():
-    names=sorted(p.stem for p in WG.glob('wg-usa*.conf')
-        if re.fullmatch(r'wg-usa[0-9]*',p.stem) and all(f.is_file() for f in paths(p.stem)))
-    check(names,'No managed tunnel found. Use option 1 first.')
-    if len(names)==1:
-        return names[0]
-    for i,name in enumerate(names,1):
-        print(i,name,*profile(paths(name)[0])[:2])
-    choice=input('Select tunnel number: ').strip()
+    names=inventory()
+    if not names:
+        return None
+    choice=input('Select tunnel number (0 cancels): ').strip()
+    if choice=='0':
+        return None
     check(choice in [str(i+1) for i in range(len(names))],'Invalid selection.')
     return names[int(choice)-1]
 
@@ -191,13 +214,11 @@ def matches_ip(p,ip):
     return re.search(r'(?im)^\s*Address\s*=[^\n#]*?(?<![\d.])'+re.escape(ip)+r'(?![\d.])',
                      p.read_text(errors='replace'))
 
-def switch(dev,src):
+def managed(dev):
     cfg,unit,dep=paths(dev)
     check(all(f.is_file() and not f.is_symlink() for f in (cfg,unit,dep)) and
           not dep.parent.is_symlink(),'Unexpected managed file layout.')
     old=profile(cfg)
-    info=profile(src)
-    ip=info[0]
     n=int(dev[6:] or 1)-1
     check(0<=n<100,'Unknown tunnel number.')
     t,r=51888+n,10088+2*n
@@ -213,6 +234,80 @@ def switch(dev,src):
            (f'priority {r+1} from {old[0]}/32 prohibit' in guardtext and
             'ExecStart=/bin/sh -ec ' in guardtext and 'ip -4 rule show' in guardtext)),
           'Unexpected guard or override. Existing files left intact.')
+    return old,t,r
+
+def remove_tunnel(dev):
+    old,t,r=managed(dev)
+    ip=old[0]
+    cfg,unit,dep=paths(dev)
+    tunnel='wg-quick@'+dev+'.service'
+    guard=unit.name
+    print(f'Remove {dev} ({ip}, {old[1]}) and its source protection?')
+    print('First disable its 3x-ui routes and outbound. The panel will not be edited.')
+    print('Private backups are retained. The other tunnels stay running.')
+    if input('Type '+dev+' to confirm removal: ').strip()!=dev:
+        print('Cancelled. No changes.')
+        return
+    def links():
+        return {i['ifname'] for i in json.loads(cmd('ip','-j','link','show'))}
+    def active(svc):
+        state=cmd('systemctl','show','--property=ActiveState','--value',svc)
+        check(state in ('active','inactive','failed'),'Wait for service transition to finish.')
+        return state=='active'
+    running=[s for s in (guard,tunnel) if active(s)]
+    enabled=[s for s in (guard,tunnel) if cmd('systemctl','is-enabled',s,optional=True)=='enabled']
+    if dev in links():
+        check(tunnel in running and (dev,ip) in addresses() and
+              cmd('wg','show',dev,'public-key')==cmd('wg','pubkey',data=old[2]+'\n'),
+              'Live interface differs from this managed profile. Nothing removed.')
+    check(not any(d!=dev and a==ip for d,a in addresses()),'Tunnel address is shared. Nothing removed.')
+    root=WG/'.windscribe-removed'
+    root.mkdir(mode=0o700,exist_ok=True)
+    backup=Path(tempfile.mkdtemp(prefix=dev+'-',dir=root))
+    files=(cfg,unit,dep)
+    for f in files:
+        filesafe(backup/f.name,f.read_text())
+    print('Private backup:',backup)
+    history=backup_dir(dev)
+    moved=False
+    try:
+        cmd('systemctl','stop',tunnel,timeout=60)
+        check(dev not in links(),'Interface still exists. Keeping protection.')
+        cmd('systemctl','stop',guard)
+        rules=cmd('ip','-4','rule','show').splitlines()
+        check(not any(l.split(':')[0] in (str(r),str(r+1)) and 'from '+ip+' ' in l
+                      for l in rules),'Routing rules still present. Inspect before removing.')
+        if enabled:
+            cmd('systemctl','disable',*enabled)
+        if history.exists():
+            history.rename(backup/'history')
+            moved=True
+        for f in files:
+            f.unlink()
+        if not any(dep.parent.iterdir()):
+            dep.parent.rmdir()
+        cmd('systemctl','daemon-reload')
+    except BaseException:
+        print('Removal failed. Restoring selected tunnel from',backup)
+        dep.parent.mkdir(mode=0o755,exist_ok=True)
+        for f in files:
+            if not f.exists():
+                filesafe(f,(backup/f.name).read_text(),0o600 if f==cfg else 0o644)
+        if moved:
+            (backup/'history').rename(history)
+        cmd('systemctl','daemon-reload')
+        if enabled:
+            cmd('systemctl','enable',*enabled)
+        for svc in running:
+            cmd('systemctl','start',svc,timeout=60)
+        raise
+    print(dev,'removed. To reinstall, choose option 1 and supply',backup/cfg.name)
+
+def switch(dev,src):
+    old,t,r=managed(dev)
+    cfg,unit,dep=paths(dev)
+    info=profile(src)
+    ip=info[0]
     for svc in (dev+'-killswitch.service','wg-quick@'+dev+'.service'):
         cmd('systemctl','is-active','--quiet',svc)
         cmd('systemctl','is-enabled','--quiet',svc)
@@ -386,13 +481,22 @@ def main():
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if len(sys.argv)==1:
         print('1  Install a new tunnel\n2  Switch config on an existing tunnel\n'
-              '3  Restore the previous profile\n4  Print current 3x-ui JSON\n0  Exit')
+              '3  Restore the previous profile\n4  Print current 3x-ui JSON\n'
+              '5  List existing tunnels\n6  Remove one tunnel\n0  Exit')
         action=input('Option: ').strip()
         if action=='0':
             return
-        check(action in ('1','2','3','4'),'Unknown option.')
+        if action=='5':
+            inventory()
+            return
+        check(action in ('1','2','3','4','6'),'Unknown option.')
         if action!='1':
             dev=select_tunnel()
+            if dev is None:
+                return
+            if action=='6':
+                remove_tunnel(dev)
+                return
             if action=='4':
                 show(dev,profile(paths(dev)[0])[0],True)
                 return
